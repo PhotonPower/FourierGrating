@@ -260,7 +260,9 @@ Reihenfolge nach M19. Spezifikation: Plan Abschnitte „Erweiterungen ab Version
     – `V21i.RingsProfile`, `V22g.RingsProfileInTheClassPath`
   - Erledigt (Plan v2.51): Superstrat bei ebenen Wellen (k∥ der Quellspektren, Hintergrund, Normierung auf µm²) –
     `V21i.HalfSpaceMaterials`, `V22g.HalfSpaceMaterialsOfTheClassPath`
-  - Offen bei den Gradienten: RK
+  - Umgesetzt (ohne Testlauf): Gradienten mit RK für Strahlen (Ringschichten, feste Schrittfolge) – `V21i.RkRingLayers`,
+    lokal nicht gelaufen, auf dem Zielsystem nachholen
+  - Offen bei den Gradienten: RK für ebene Wellen (affine Quellenkette)
 - [ ] **M21** P-zählige Drehsymmetrie: gekoppelte Harmonische m0 + lP, Winkelkoeffizienten aus `polygon2d`/
   `contour2d`/`cad`, Symmetrieklassen, Laurent (FFF als Stufe 2)
   - Abnahme: V22a–g (Plan)

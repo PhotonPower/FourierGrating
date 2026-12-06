@@ -996,6 +996,27 @@ TEST(V21i, LiRAllParameters) {
                     "/materials/core/n/0", "/materials/core/n/1", "/materials/shell/eps", "/materials/film/n"});
 }
 
+// RK (Plan "Differenzierbarkeit", reverse rule of the RK slices): the ring layer is integrated with the fixed step
+// sequence of the solver; radii, materials, thicknesses against differences of the RK solution, and RK = RCWA
+TEST(V21i, RkRingLayers) {
+  nlohmann::json j = gradientCase("li_r", false);
+  j["solver"] = "rk";
+  j["rk"] = {{"tol", 1e-10}};
+  checkCylGradient(j, "li_r rk", false,
+                   {"/layers/0/thickness_um", "/layers/1/thickness_um", "/layers/1/radii_um/0", "/layers/1/radii_um/1",
+                    "/materials/core/n/1", "/materials/shell/eps", "/materials/film/n"});
+  fg::Objective obj;
+  obj.cylindrical = {{fg::CylRef{'R', true, 0}, 1.0}, {fg::CylRef{'T', true, 0}, 0.5}};
+  const std::vector<std::string> params = {"/layers/1/radii_um/1", "/materials/shell/eps", "/layers/1/thickness_um"};
+  nlohmann::json c = j;
+  c["solver"] = "rcwa";
+  const fg::GradientResult a = fg::gradient(j.dump(), obj, params), b = fg::gradient(c.dump(), obj, params);
+  for (std::size_t q = 0; q < params.size(); ++q) {
+    std::printf("V21i rk vs rcwa %-24s %+.10e  %+.10e\n", params[q].c_str(), a.grad[q], b.grad[q]);
+    EXPECT_NEAR(a.grad[q], b.grad[q], 2e-6 * std::max(1.0, std::abs(b.grad[q]))) << params[q];
+  }
+}
+
 TEST(V21i, LaurentRadiiAndMaterials) {
   checkCylGradient("laurent", false, {"/layers/1/radii_um/0", "/layers/1/radii_um/1", "/materials/shell/eps"});
   // the Simulation path (Python value_and_grad) gives the same
