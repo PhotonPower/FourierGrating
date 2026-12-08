@@ -17,7 +17,9 @@
 #include "fg/core/prof.hpp"
 #include "fg/cyl/excitation.hpp"
 #include "fg/cyl/propagation.hpp"
+#include "fg/solvers/butcher.hpp"
 #include "fg/solvers/rcwa.hpp"
+#include "fg/solvers/rk.hpp"
 
 namespace fg::detail {
 
@@ -228,6 +230,102 @@ cyl::PlaneWaveSource sourceBlock(const cyl::PlaneWaveSource& B, int b, Eigen::In
   return s;
 }
 
+/// Spectral radius for the slice criterion (as the solver: eigenvalues up to n = 800, else power iteration).
+double spectralRadius(const MatC& M) {
+  if (M.rows() <= 800) {
+    Eigen::ComplexEigenSolver<MatC> es(M, false);
+    return es.eigenvalues().cwiseAbs().maxCoeff();
+  }
+  VecC v(M.rows());
+  for (Eigen::Index k = 0; k < v.size(); ++k) v(k) = std::exp(I * (0.7 * static_cast<double>(k)));
+  v.normalize();
+  double rho = 0;
+  for (int it = 0; it < 60; ++it) {
+    VecC w = M * v;
+    const double nw = w.norm();
+    if (nw == 0) break;
+    if (it >= 40) rho = std::max(rho, nw);
+    v = w / nw;
+  }
+  return rho;
+}
+
+/// RK slices of one ring layer (constant M per layer, as the solver's rkLayer): stability slices (Plan
+/// eq:slicecrit), step doubling with the recorded fixed step sequence, bisection while the growth is too large.
+struct RkSlice {
+  MatC T;        ///< field transfer over the slice
+  RKSteps steps;  ///< accepted steps (y local to the slice start, h)
+  SMatrix S;     ///< Psi_ref^-1 T Psi_ref -> S (Plan eq:rkslice)
+};
+
+std::vector<RkSlice> rkSlices(const MatC& M, double rhoEst, double H, const ModeBasis& ref, const SolverOptions& opt) {
+  const ButcherTableau tab = ButcherTableau::byName(opt.rkTableau);
+  const double growth = opt.growthLimit > 0 ? opt.growthLimit : 1e8;
+  const double rho = std::max(rhoEst, spectralRadius(M));
+  const int K = std::max(1, static_cast<int>(std::ceil(rho * H / std::log(growth))));
+  std::vector<RkSlice> out;
+  std::function<void(double, double, int)> slice = [&](double ya, double yb, int depth) {
+    RkSlice sl;
+    RKStats st;
+    sl.T = rkTransferConstant(M, yb - ya, tab, opt.rkTol, rho, st, &sl.steps);
+    if ((!sl.T.allFinite() || sl.T.cwiseAbs().maxCoeff() > growth) && depth < 12) {
+      slice(ya, 0.5 * (ya + yb), depth + 1);
+      slice(0.5 * (ya + yb), yb, depth + 1);
+      return;
+    }
+    FG_REQUIRE(sl.T.allFinite(), "RK transfer matrix not finite");
+    sl.S = rkSliceSMatrix(sl.T, ref);
+    out.push_back(std::move(sl));
+  };
+  for (int k = 0; k < K; ++k) slice(H * k / K, H * (k + 1) / K, 0);
+  return out;
+}
+
+/// Reverse rule of the RK slices of a layer: cotangent Sb of the layer S-matrix -> dL/dM (the sum over all stage
+/// matrices, M constant), dL/d(ln H) as sum hbar h, and the cotangents of the reference basis (Plan "RK-Propagator").
+MatC rkLayerReverse(const std::vector<RkSlice>& sl, const MatC& M, const ModeBasis& ref, const SolverOptions& opt,
+                    const SMatrix& Sb, double& dLdlnH, MatC* refPsib, MatC* refPsiInvb) {
+  const ButcherTableau tab = ButcherTableau::byName(opt.rkTableau);
+  const std::size_t ns = sl.size();
+  std::vector<SMatrix> pre(ns);  // prefix products of the slice S-matrices
+  for (std::size_t i = 0; i < ns; ++i) pre[i] = i == 0 ? sl[0].S : star(pre[i - 1], sl[i].S);
+  MatC Msum = MatC::Zero(M.rows(), M.cols());
+  SMatrix cur = Sb;
+  for (std::size_t i = ns; i-- > 0;) {
+    SMatrix Ab, Si;
+    if (i == 0) {
+      Si = cur;
+    } else {
+      adjoint::star(pre[i - 1], sl[i].S, cur, Ab, Si);
+    }
+    const MatC Tref = ref.PsiInv * sl[i].T * ref.Psi;
+    MatC Trefb;
+    adjoint::fromTransfer(Tref, Si, Trefb);
+    if (refPsiInvb) adjoint::accumulate(*refPsiInvb, MatC(Trefb * (sl[i].T * ref.Psi).adjoint()));
+    if (refPsib) adjoint::accumulate(*refPsib, MatC((ref.PsiInv * sl[i].T).adjoint() * Trefb));
+    MatC G = ref.PsiInv.adjoint() * Trefb * ref.Psi.adjoint();
+    const std::size_t ms = sl[i].steps.h.size();
+    std::vector<MatC> Pk(ms), Lk(ms);
+    for (std::size_t k = 0; k < ms; ++k) {
+      const std::vector<MatC> nodes(static_cast<std::size_t>(tab.stages()), M);
+      Pk[k] = rkStepPropagator(nodes, sl[i].steps.h[k], tab);
+      Lk[k] = k == 0 ? Pk[k] : MatC(Pk[k] * Lk[k - 1]);
+    }
+    for (std::size_t k = ms; k-- > 0;) {
+      const MatC Pb = k == 0 ? G : MatC(G * Lk[k - 1].adjoint());
+      std::vector<MatC> nb;
+      double hb = 0;
+      const std::vector<MatC> nodes(static_cast<std::size_t>(tab.stages()), M);
+      adjoint::rkStep(nodes, sl[i].steps.h[k], tab, Pb, nb, &hb);
+      dLdlnH += hb * sl[i].steps.h[k];
+      for (const MatC& m : nb) Msum += m;
+      G = Pk[k].adjoint() * G;
+    }
+    cur = std::move(Ab);
+  }
+  return Msum;
+}
+
 }  // namespace
 
 GradientResult cylindricalGradient(const std::string& configJson, const io::RunConfig& cfg, const Wavelength& wl,
@@ -237,7 +335,7 @@ GradientResult cylindricalGradient(const std::string& configJson, const io::RunC
                  !objective.cylindrical.empty(),
              "gradient (cylindrical): the objective takes the powers R and T (side \"C:R\", \"C:T\", per harmonic "
              "\"C:RM\", \"C:TM\")");
-  FG_REQUIRE(cfg.solver.kind == SolverKind::RCWA, "gradient (cylindrical): RCWA only (V21i)");
+  const bool rk = cfg.solver.kind == SolverKind::RK;  // M20: RK of the ring layers (constant M per layer), beams
   const json j = json::parse(configJson);
   std::vector<CylParam> ps;
   for (const auto& ptr : params) ps.push_back(resolveCyl(j, cfg, ptr));
@@ -246,6 +344,7 @@ GradientResult cylindricalGradient(const std::string& configJson, const io::RunC
   // a beam in the scattered-field formulation (Plan v2.49): scattered field + background is the total-field solution on
   // the same grid (sigma = (M - M_bg) F_bg, V21e on rounding), so R and T and their gradient follow the total-field chain
   const bool pw = P.planeWave;
+  FG_REQUIRE(!(rk && pw), "gradient (cylindrical): RK for plane waves is not yet available (RCWA)");
   const Eigen::Index n = P.grid.k.size();
   const double k0 = P.k0;
   // material names of the (expanded) layers: homogeneous -> one, rings -> inner to outer, polygon2d / contour2d ->
@@ -378,6 +477,7 @@ GradientResult cylindricalGradient(const std::string& configJson, const io::RunC
     std::vector<LayerModes> modes(L);
     std::vector<cyl::CylQ> Q(L);
     std::vector<MatC> Ml(L);
+    std::vector<std::vector<RkSlice>> rks(L);  // RK: the slices of the ring layers
     // plane wave: per ring layer the particular solution p_k = (kappa_k - M)^-1 sigma_k a_k (as modalSources)
     struct Src {
       cyl::PlaneWaveSource B;
@@ -399,11 +499,17 @@ GradientResult cylindricalGradient(const std::string& configJson, const io::RunC
       } else {
         Q[l] = basis.Q(l);  // cylQ (block-diagonal over a class) or coupledQ (angular layers)
         Ml[l] = cyl::propagationMatrix(kt, Q[l]);
-        md = basis.modes(Ml[l]);  // ring layers of a class: per harmonic (CylBasis::modes)
+        if (!rk) md = basis.modes(Ml[l]);  // ring layers of a class: per harmonic (CylBasis::modes)
       }
-      RCWASliceRecord rec;
-      E[l].S = stableLayerSMatrix(md, H, ref, &rec);
-      modes[l] = std::move(rec.modes);
+      if (rk && !lay.homogeneous()) {  // RK slices (M20): S = star of the slice S-matrices
+        rks[l] = rkSlices(Ml[l], basis.rhoEstimate(lay), H, ref, cfg.solver);
+        E[l].S = rks[l][0].S;
+        for (std::size_t i = 1; i < rks[l].size(); ++i) E[l].S = star(E[l].S, rks[l][i].S);
+      } else {
+        RCWASliceRecord rec;
+        E[l].S = stableLayerSMatrix(md, H, ref, &rec);
+        modes[l] = std::move(rec.modes);
+      }
       E[l].u = zero;
       E[l].v = zero;
       if (pw && !lay.homogeneous()) {
@@ -545,26 +651,34 @@ GradientResult cylindricalGradient(const std::string& configJson, const io::RunC
                      (2 * dk);
         }
       }
-      MatC Wub, Wdb, Lub, Ldb;
-      VecC lub, ldb;
-      double hb = 0;
-      adjoint::layerSMatrix(modes[l], H, ref, Eb.S, Wub, Wdb, lub, ldb, hb, supParam ? &refPsiInvb : nullptr, &Lub, &Ldb);
-      hBar[l] += hb;
-      const Eigen::Index nm = modes[l].lu.size();
-      MatC W(4 * nf, 2 * nm), Wb(4 * nf, 2 * nm);
-      W << modes[l].Wu, modes[l].Wd;
-      Wb << Wub, Wdb;
-      VecC lam(2 * nm), lamb(2 * nm);
-      lam << modes[l].lu, modes[l].ld;
-      lamb << lub, ldb;
-      std::vector<int> cls(static_cast<std::size_t>(2 * nm), 0);
-      for (Eigen::Index q = nm; q < 2 * nm; ++q) cls[static_cast<std::size_t>(q)] = 1;
-      // degenerate pairs (harmonics m, -m of a block-diagonal class layer, e.g. a circle about the axis) coupled by the
-      // perturbation: their part stays in Lambda (Plan v2.52)
-      MatC Lam = MatC::Zero(2 * nm, 2 * nm);
-      Lam.topLeftCorner(nm, nm) = Lub;
-      Lam.bottomRightCorner(nm, nm) = Ldb;
-      MatC Mb = adjoint::eig(W, lam, Wb, lamb, cls, &Lam);
+      MatC Mb;
+      if (rk && !lay.homogeneous()) {
+        double dLdlnH = 0;
+        Mb = rkLayerReverse(rks[l], Ml[l], ref, cfg.solver, Eb.S, dLdlnH, supParam ? &refPsib : nullptr,
+                            supParam ? &refPsiInvb : nullptr);
+        hBar[l] += dLdlnH / H;
+      } else {
+        MatC Wub, Wdb, Lub, Ldb;
+        VecC lub, ldb;
+        double hb = 0;
+        adjoint::layerSMatrix(modes[l], H, ref, Eb.S, Wub, Wdb, lub, ldb, hb, supParam ? &refPsiInvb : nullptr, &Lub, &Ldb);
+        hBar[l] += hb;
+        const Eigen::Index nm = modes[l].lu.size();
+        MatC W(4 * nf, 2 * nm), Wb(4 * nf, 2 * nm);
+        W << modes[l].Wu, modes[l].Wd;
+        Wb << Wub, Wdb;
+        VecC lam(2 * nm), lamb(2 * nm);
+        lam << modes[l].lu, modes[l].ld;
+        lamb << lub, ldb;
+        std::vector<int> cls(static_cast<std::size_t>(2 * nm), 0);
+        for (Eigen::Index q = nm; q < 2 * nm; ++q) cls[static_cast<std::size_t>(q)] = 1;
+        // degenerate pairs (harmonics m, -m of a block-diagonal class layer, e.g. a circle about the axis) coupled by the
+        // perturbation: their part stays in Lambda (Plan v2.52)
+        MatC Lam = MatC::Zero(2 * nm, 2 * nm);
+        Lam.topLeftCorner(nm, nm) = Lub;
+        Lam.bottomRightCorner(nm, nm) = Ldb;
+        Mb = adjoint::eig(W, lam, Wb, lamb, cls, &Lam);
+      }
       if (Msrc.size()) Mb += Msrc;
       cyl::CylQ Qb = cyl::propagationMatrixBar(kt, Q[l], Mb);
       if (lay.homogeneous()) {

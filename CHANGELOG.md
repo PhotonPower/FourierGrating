@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Hinzugefügt
+- M20, Gradienten mit RK (Strahl): `gradient` mit `"solver": "rk"` für Ringschichten (konstantes M je Schicht, RK-Scheiben
+  und feste Schrittfolge wie im Löser, Rückwärtsregel über `adjoint::rkStep`). Ebene Wellen mit RK werden abgelehnt.
+  Test `V21i.RkRingLayers` (Differenzenquotienten und RK = RCWA) – lokal nicht gelaufen (8 GB), auf einem Server nachholen.
 - M19, Stufe C3 (Plan v2.57): Gradienten des seitlichen Streuflusses und der Absorption mit RK (Total- und
   Streufeldformulierung). Die RK-Scheiben werden wie im Löser an den Knoten der Seitenquadratur geteilt, Q am Knoten
   auf der Knotenhöhe. Test `M19_Gradient.AperiodicLateralAndAbsorbedRK` (≤ 1,6e-7).
