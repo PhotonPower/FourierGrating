@@ -965,11 +965,15 @@ nlohmann::json gradientCase(const std::string& fac, bool metal) {
 double cylObjective(const fg::CylindricalResult& r) { return r.reflected + 0.5 * r.transmitted + 2 * r.transmittedPerHarmonic[1]; }
 
 /// Adjoint against central differences (step 1e-5 max(0.1, |v|)), criterion of M19: 1e-6 max(1, |fd|).
-void checkCylGradient(const nlohmann::json& j, const std::string& fac, bool metal, const std::vector<std::string>& params) {
+/// RK: the slices of the gradient differ from the solver's step sequence by O(tol) (open point; measured 6e-10 at
+/// tol 1e-8), hence the value check of 1e-7 instead of 1e-12.
+void checkCylGradient(const nlohmann::json& j, const std::string& fac, bool metal, const std::vector<std::string>& params,
+                      fg::SolverKind kind = fg::SolverKind::RCWA) {
   fg::Objective obj;
   obj.cylindrical = {{fg::CylRef{'R', true, 0}, 1.0}, {fg::CylRef{'T', true, 0}, 0.5}, {fg::CylRef{'T', false, 1}, 2.0}};
   const fg::GradientResult g = fg::gradient(j.dump(), obj, params);
-  EXPECT_NEAR(g.value, cylObjective(solveConfig(j.dump()).cylindrical), 1e-12) << fac;
+  EXPECT_NEAR(g.value, cylObjective(solveConfig(j.dump(), kind).cylindrical),
+              kind == fg::SolverKind::RK ? 1e-7 : 1e-12) << fac;
   for (std::size_t q = 0; q < params.size(); ++q) {
     const nlohmann::json::json_pointer p(params[q]);
     const double v = j.at(p).get<double>(), h = 1e-5 * std::max(0.1, std::abs(v));
@@ -977,7 +981,8 @@ void checkCylGradient(const nlohmann::json& j, const std::string& fac, bool meta
     a[p] = v + h;
     b[p] = v - h;
     const double fd =
-        (cylObjective(solveConfig(a.dump()).cylindrical) - cylObjective(solveConfig(b.dump()).cylindrical)) / (2 * h);
+        (cylObjective(solveConfig(a.dump(), kind).cylindrical) - cylObjective(solveConfig(b.dump(), kind).cylindrical)) /
+        (2 * h);
     std::printf("V21i %s%s %-24s adjoint %+.10e  fd %+.10e  diff %.1e\n", fac.c_str(), metal ? " metal" : "",
                 params[q].c_str(), g.grad[q], fd, std::abs(g.grad[q] - fd));
     EXPECT_NEAR(g.grad[q], fd, 1e-6 * std::max(1.0, std::abs(fd))) << fac << " " << params[q];
@@ -994,6 +999,28 @@ TEST(V21i, LiRAllParameters) {
   checkCylGradient("li_r", false,
                    {"/layers/0/thickness_um", "/layers/1/thickness_um", "/layers/1/radii_um/0", "/layers/1/radii_um/1",
                     "/materials/core/n/0", "/materials/core/n/1", "/materials/shell/eps", "/materials/film/n"});
+}
+
+// RK (Plan "Differenzierbarkeit", reverse rule of the RK slices): the ring layer is integrated with the fixed step
+// sequence of the solver; radii, materials, thicknesses against differences of the RK solution, and RK = RCWA
+TEST(V21i, RkRingLayers) {
+  // RK is about 100 times slower than RCWA (fixed step sequence, tolerance 1e-8): small spectral grid (kappa_max 0.5)
+  nlohmann::json j = gradientCase("li_r", false);
+  j["cylindrical"]["spectrum"]["kappa_max"] = 0.5;
+  j["solver"] = "rk";
+  j["rk"] = {{"tol", 1e-8}};
+  checkCylGradient(j, "li_r rk", false, {"/layers/1/radii_um/1", "/materials/shell/eps", "/layers/1/thickness_um"},
+                   fg::SolverKind::RK);
+  fg::Objective obj;
+  obj.cylindrical = {{fg::CylRef{'R', true, 0}, 1.0}, {fg::CylRef{'T', true, 0}, 0.5}};
+  const std::vector<std::string> params = {"/layers/1/radii_um/1", "/materials/shell/eps", "/layers/1/thickness_um"};
+  nlohmann::json c = j;
+  c["solver"] = "rcwa";
+  const fg::GradientResult a = fg::gradient(j.dump(), obj, params), b = fg::gradient(c.dump(), obj, params);
+  for (std::size_t q = 0; q < params.size(); ++q) {
+    std::printf("V21i rk vs rcwa %-24s %+.10e  %+.10e\n", params[q].c_str(), a.grad[q], b.grad[q]);
+    EXPECT_NEAR(a.grad[q], b.grad[q], 2e-6 * std::max(1.0, std::abs(b.grad[q]))) << params[q];
+  }
 }
 
 TEST(V21i, LaurentRadiiAndMaterials) {
